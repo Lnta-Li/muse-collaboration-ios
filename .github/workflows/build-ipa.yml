@@ -1,0 +1,93 @@
+name: Build IPA
+
+# 多AI协作平台 iOS 版构建：
+# 1) 在模拟器上跑单元测试（含两个账号容器 Cookie 隔离验证）
+# 2) 无签名构建真机版并打包为 IPA，供 SideStore / AltStore 用免费 Apple ID 重签侧载
+#
+# 使用方式：把本目录内容放到仓库根目录后，在 GitHub 仓库的
+# Actions 页手动运行 "Build IPA"，或 push 到 main 触发。
+# 若源码放在仓库子目录，请把下面的 PROJECT_DIR 改为该子目录，
+# 并把本文件放到仓库根目录的 .github/workflows/ 下。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+env:
+  PROJECT_DIR: "."
+  PROJECT: "MuseCollab.xcodeproj"
+  SCHEME: "MuseCollab"
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun simctl list devices available | grep -E "iPhone" | head -5
+
+      - name: Run unit tests on simulator (isolation check)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+          # simctl 按运行时从旧到新分组，取最后一台 iPhone 即最新运行时，
+          # 避免选到低于 iOS 17 部署目标的旧模拟器。
+          UDID=$(xcrun simctl list devices available \
+            | grep -E "iPhone" \
+            | tail -1 \
+            | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+          if [ -z "$UDID" ]; then
+            echo "No iPhone simulator available" >&2
+            exit 1
+          fi
+          echo "Using simulator: $UDID"
+          xcodebuild test \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Build unsigned device app
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Package IPA
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Build/Products/Release-iphoneos/MuseCollab.app"
+          test -d "$APP_PATH"
+          rm -rf Payload MuseCollab-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r MuseCollab-unsigned.ipa Payload
+          ls -lh MuseCollab-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MuseCollab-unsigned-ipa
+          path: ${{ env.PROJECT_DIR }}/MuseCollab-unsigned.ipa
+          if-no-files-found: error
